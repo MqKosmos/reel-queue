@@ -1,0 +1,51 @@
+name: publish queue
+
+# Task 16: posts queued Reels at their slot. Hourly at :05 (UTC; the slot carries its Berlin offset, so the
+# time zone of the cron does not matter). A run takes every queued slot up to 65 min ahead and sleeps until it.
+on:
+  schedule:
+    - cron: "5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: create + poll the container, never publish, never change the queue"
+        type: boolean
+        default: true
+      only:
+        description: "optional: only this queue tag (q-...), ignores the slot time"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reel-queue
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: git identity
+        run: |
+          git config user.name "reel-queue bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: publish due reels
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_USER_ID: ${{ vars.IG_USER_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          ONLY: ${{ inputs.only }}
+        run: python run_queue.py publish
+      - name: delete release assets older than 48 h
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python run_queue.py cleanup

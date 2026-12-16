@@ -1,20 +1,23 @@
 # reel-queue
 
 Öffentliches Repo nur für die Instagram-Warteschlange von reel-kit (Task 16). Nichts Sensibles hier: kein Rohmaterial, keine Logs, kein Token.
-Quelle dieses Ordners: `reel-kit/github/reel-queue/`.
+Quelle dieses Ordners: `reel-kit/github/reel-queue/` (dort ändern, dann hierher kopieren).
 
-## Schritt 0: Probe (veröffentlicht nichts)
+## So läuft es
+1. HQ, Tab Veröffentlichen, Knopf **Planen (GitHub)**: Freigabe-Prüfung (inkl. Zensur-Prüfung), Instagram-Kopie, Upload als Release-Datei (Tag `q-<video>-<n>`), Eintrag `queue/q-<video>-<n>.json` mit Status `queued`.
+2. Workflow **publish queue** läuft stündlich um :05 (UTC). Ein Lauf nimmt jeden Slot bis 65 min voraus, wartet bis zum Slot, legt den Container mit `video_url` an, schreibt die Container-ID ins Repo (Doppel-Schutz), wartet bis 10 min auf `FINISHED`, prüft die letzten Posts auf gleiche Beschreibung, dann `media_publish`.
+3. Erfolg: Status `published` + Media-ID + Link, Release-Datei wird gelöscht. Fehler: Status `error`, Datei bleibt, der Lauf schlägt fehl (GitHub schickt dir eine Mail).
+4. Lief bis Slot + 30 min kein Lauf: Status `missed`, nichts wird gepostet. Das HQ zeigt es in „Verpasste Uploads“, sobald der Laptop wieder an ist. Kein automatisches Nachholen.
+5. Aufräumen nach jedem Lauf: Release-Dateien älter als 48 h werden gelöscht, egal welcher Status. Ausnahme: ein noch geplantes Reel, dessen Slot in der Zukunft liegt.
 
-Prüft, ob Instagram ein Video von GitHub holt (`video_url`). Der Workflow legt nur einen Container an und fragt bis 5 min den Status ab. Kein `media_publish`, der Container verfällt von selbst.
+Wichtig: Eine geplante Release-Datei ist bis zum Posten **öffentlich herunterladbar** (Repo ist öffentlich).
 
-1. Auf github.com ein **öffentliches** Repo `reel-queue` anlegen, den Inhalt dieses Ordners hochladen (`.github/workflows/probe.yml`, `probe.py`, `README.md`).
-2. Repo > Settings > Secrets and variables > Actions > New repository secret: Name `IG_TOKEN`, Token selbst einfügen (derselbe wie bei ig-collector).
-3. Test-Datei: ein **schon veröffentlichtes** Reel (zensiert), am besten unter 100 MB, umbenannt in `probe.mp4`.
-   - Repo > Releases > Draft a new release, Tag `probe`, `probe.mp4` anhängen, Publish.
-   - Optional für Variante raw: `probe.mp4` zusätzlich ins Repo hochladen (Add file > Upload files).
-4. Actions > "probe video_url" > Run workflow:
-   - release_url: `https://github.com/<user>/reel-queue/releases/download/probe/probe.mp4`
-   - raw_url (optional): `https://raw.githubusercontent.com/<user>/reel-queue/main/probe.mp4`
-5. Ergebnis steht in der Job-Zusammenfassung (Tabelle: Host, Content-Type, Weiterleitungen, IG-Status). Grün = mindestens eine Variante `FINISHED`.
+## Einrichten (einmal)
+1. Dateien hochladen: `run_queue.py`, `.github/workflows/publish.yml`, `README.md` (probe.* dürfen bleiben).
+2. Secret `IG_TOKEN` ist schon gesetzt (Schritt 0). Optional Repo-Variable `IG_USER_ID` (spart einen API-Aufruf).
+3. Settings > Actions > General > Workflow permissions: „Read and write permissions“ (der Workflow schreibt `queue/` und löscht Release-Dateien).
+4. Test ohne Posten: Reel im HQ planen, dann Actions > "publish queue" > Run workflow, `dry_run` angehakt lassen, `only` = Tag (z. B. `q-2026-12-12_0011-3`). Legt nur einen Container an, postet nie, ändert die Warteschlange nicht.
 
-Danach Release `probe` und ggf. `probe.mp4` im Repo wieder löschen.
+## Hinweise
+- Zeitplan-Workflows in öffentlichen Repos schaltet GitHub nach 60 Tagen ohne Commit ab. Jeder gepostete Reel ist ein Commit, also nur bei langer Pause relevant: dann unter Actions wieder einschalten.
+- API-Budget: höchstens 90 Instagram-Aufrufe pro Lauf (200/h teilen sich reel-queue und ig-collector).
