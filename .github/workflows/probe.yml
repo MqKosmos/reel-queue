@@ -1,0 +1,43 @@
+name: probe video_url (never publishes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_url:
+        description: "Release asset URL (https://github.com/<user>/reel-queue/releases/download/probe/probe.mp4)"
+        required: true
+      raw_url:
+        description: "optional: raw.githubusercontent.com URL of the same file committed to the repo"
+        required: false
+        default: ""
+      pages_url:
+        description: "optional: GitHub Pages URL of the same file"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: probe
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          IG_USER_ID: ${{ vars.IG_USER_ID }}
+          URL_RELEASE: ${{ inputs.release_url }}
+          URL_RAW: ${{ inputs.raw_url }}
+          URL_PAGES: ${{ inputs.pages_url }}
+        run: python probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe_result
+          path: probe_result.json
+          if-no-files-found: ignore
