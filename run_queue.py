@@ -134,10 +134,13 @@ def gh(method, path):
 
 
 def delete_release(tag):
-    rel = gh("GET", f"releases/tags/{urllib.parse.quote(tag)}")
+    """Release + tag, each only if it exists (DELETE on a missing ref answers 422, not 404)."""
+    q = urllib.parse.quote(tag)
+    rel = gh("GET", f"releases/tags/{q}")
     if rel:
         gh("DELETE", f"releases/{rel['id']}")
-    gh("DELETE", f"git/refs/tags/{urllib.parse.quote(tag)}")
+    if gh("GET", f"git/ref/tags/{q}"):
+        gh("DELETE", f"git/refs/tags/{q}")
 
 
 # ---------- queue files + git ----------
