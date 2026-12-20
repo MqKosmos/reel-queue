@@ -1,7 +1,7 @@
 {
  "reel_key": "2026-11-28_0172/1",
  "tag": "q-2026-11-28_0172-1",
- "state": "processing",
+ "state": "published",
  "slot": "2026-12-20T16:00:00+01:00",
  "slot_local": "2026-12-20 16:00",
  "caption": "Was hält dich davon ab?\n\n🎥 @theveganslytherin\n\nTiere sind jemand, nicht etwas.\nMehr: TheyAreSomeone.org\nAktivismusformen: RichtigLautVegan.de/Aktiv",
@@ -12,9 +12,9 @@
  "asset_id": 910799677,
  "queued_at": "2026-12-20T13:28:17Z",
  "container_id": "18429687850154918",
- "media_id": "",
- "permalink": "",
- "published_at": "",
+ "media_id": "18124536556994824",
+ "permalink": "https://www.instagram.com/reel/DhLLSvDBv1U/",
+ "published_at": "2026-12-20T15:02:50+0000",
  "error": "",
- "updated_at": "2026-12-20T15:00:00Z"
+ "updated_at": "2026-12-20T15:02:59Z"
 }
