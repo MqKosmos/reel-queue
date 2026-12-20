@@ -5,8 +5,8 @@ Quelle dieses Ordners: `reel-kit/github/reel-queue/` (dort ändern, dann hierher
 
 ## So läuft es
 1. HQ, Tab Veröffentlichen, Knopf **Planen (GitHub)**: Freigabe-Prüfung (inkl. Zensur-Prüfung), Instagram-Kopie, Upload als Release-Datei (Tag `q-<video>-<n>`), Eintrag `queue/q-<video>-<n>.json` mit Status `queued`.
-2. Workflow **publish queue** läuft stündlich um :05 (UTC). Ein Lauf nimmt jeden Slot bis 65 min voraus, wartet bis zum Slot, legt den Container mit `video_url` an, schreibt die Container-ID ins Repo (Doppel-Schutz), wartet bis 10 min auf `FINISHED`, prüft die letzten Posts auf gleiche Beschreibung, dann `media_publish`.
-3. Erfolg: Status `published` + Media-ID + Link, Release-Datei wird gelöscht. Fehler: Status `error`, Datei bleibt, der Lauf schlägt fehl (GitHub schickt dir eine Mail).
+2. Workflow **publish queue** startet sofort beim Planen und zusätzlich nach Zeitplan (stündlich eingestellt, GitHub startet real nur alle 3 bis 7 h). Ein Lauf bleibt wach, bis alle Slots der nächsten 12 h gepostet sind, liest die Warteschlange alle 5 min neu und startet nach 5 h seinen Nachfolger. Zum Slot legt er den Container mit `video_url` an, schreibt die Container-ID ins Repo (Doppel-Schutz), wartet bis 10 min auf `FINISHED`, prüft die letzten Posts auf gleiche Beschreibung, dann `media_publish`.
+3. Netzfehler: der Eintrag bleibt stehen und wird alle 2 min neu versucht (ein schon geposteter Container wird dabei erkannt). Erfolg: Status `published` + Media-ID + Link, Release-Datei wird gelöscht. Fehler: Status `error`, Datei bleibt, der Lauf schlägt fehl (GitHub schickt dir eine Mail).
 4. Lief bis Slot + 30 min kein Lauf: Status `missed`, nichts wird gepostet. Das HQ zeigt es in „Verpasste Uploads“, sobald der Laptop wieder an ist. Kein automatisches Nachholen.
 5. Aufräumen nach jedem Lauf: Release-Dateien älter als 48 h werden gelöscht, egal welcher Status. Ausnahme: ein noch geplantes Reel, dessen Slot in der Zukunft liegt.
 
@@ -20,4 +20,4 @@ Wichtig: Eine geplante Release-Datei ist bis zum Posten **öffentlich herunterla
 
 ## Hinweise
 - Zeitplan-Workflows in öffentlichen Repos schaltet GitHub nach 60 Tagen ohne Commit ab. Jeder gepostete Reel ist ein Commit, also nur bei langer Pause relevant: dann unter Actions wieder einschalten.
-- API-Budget: höchstens 90 Instagram-Aufrufe pro Lauf (200/h teilen sich reel-queue und ig-collector).
+- API-Budget: höchstens 90 Instagram-Aufrufe pro Reel (200/h teilen sich reel-queue und ig-collector).
