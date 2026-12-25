@@ -1,7 +1,7 @@
 {
  "reel_key": "2026-02-08_0003/2",
  "tag": "q-2026-02-08_0003-2",
- "state": "processing",
+ "state": "published",
  "slot": "2026-12-25T18:30:00+01:00",
  "slot_local": "2026-12-25 18:30",
  "caption": "Kennt nichts anderes, also okay?\n\n🎥 @jan_herlitz\n\nTiere sind jemand, nicht etwas.\nMehr: TheyAreSomeone.org\nAktivismusformen: RichtigLautVegan.de/Aktiv",
@@ -14,9 +14,9 @@
  "asset_id": 941229315,
  "queued_at": "2026-12-25T15:09:17Z",
  "container_id": "18430347298154918",
- "media_id": "",
- "permalink": "",
- "published_at": "",
+ "media_id": "18130544633302434",
+ "permalink": "https://www.instagram.com/reel/DhYUUz0BByN/",
+ "published_at": "2026-12-25T17:31:29+0000",
  "error": "",
- "updated_at": "2026-12-25T17:30:01Z"
+ "updated_at": "2026-12-25T17:31:39Z"
 }
