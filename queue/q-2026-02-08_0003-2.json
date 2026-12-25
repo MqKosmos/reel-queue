@@ -1,7 +1,7 @@
 {
  "reel_key": "2026-02-08_0003/2",
  "tag": "q-2026-02-08_0003-2",
- "state": "queued",
+ "state": "processing",
  "slot": "2026-12-25T18:30:00+01:00",
  "slot_local": "2026-12-25 18:30",
  "caption": "Kennt nichts anderes, also okay?\n\n🎥 @jan_herlitz\n\nTiere sind jemand, nicht etwas.\nMehr: TheyAreSomeone.org\nAktivismusformen: RichtigLautVegan.de/Aktiv",
@@ -13,9 +13,10 @@
  "video_url": "https://github.com/MqKosmos/reel-queue/releases/download/q-2026-02-08_0003-2/q-2026-02-08_0003-2.mp4",
  "asset_id": 941229315,
  "queued_at": "2026-12-25T15:09:17Z",
- "container_id": "",
+ "container_id": "18430347298154918",
  "media_id": "",
  "permalink": "",
  "published_at": "",
- "error": ""
+ "error": "",
+ "updated_at": "2026-12-25T17:30:01Z"
 }
