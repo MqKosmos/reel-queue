@@ -24,7 +24,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-API_VERSION = os.environ.get("IG_API_VERSION", "v25.0")
+API_VERSION = os.environ.get("IG_API_VERSION") or "v25.0"          # only for entries that name none
 TOKEN = (os.environ.get("IG_TOKEN") or "").strip()
 QUEUE = Path(os.environ.get("QUEUE_DIR", "queue"))
 AHEAD_S = 65 * 60          # dry run: slots this far ahead count as due
@@ -48,6 +48,15 @@ class Rejected(RuntimeError):
     """Instagram refused it (4xx), and not just for now (rate limit, transient)."""
 
 
+class Expired(Rejected):
+    """The token itself is refused (code 190)."""
+
+
+class Unclear(RuntimeError):
+    """Asked to post earlier, no answer, and now it does not go on: another try does not help, but the post may be out.
+    The entry stays "processing", the HQ asks the user 90 min after the slot."""
+
+
 class Moved(RuntimeError):
     """The HQ changed or cancelled this entry meanwhile: read it again, write nothing over it."""
 
@@ -65,7 +74,7 @@ def log(msg):
 
 
 def slot_ts(entry):
-    """Slot as epoch seconds. The HQ writes it with an explicit Berlin offset, e.g. 2026-12-20T18:30:00+01:00."""
+    """Slot as epoch seconds. The HQ writes it with the offset of its PC, e.g. 2026-12-20T18:30:00+01:00."""
     try:
         dt = datetime.fromisoformat(str(entry.get("slot") or ""))
     except ValueError:
@@ -92,7 +101,7 @@ class Graph:
     def __init__(self, token=TOKEN):
         self.tok = token
         self.calls = 0
-        self.base, self.uid = "", ""
+        self.base, self.uid, self.name = "", "", ""
 
     def _req(self, path, method="GET", **params):
         self.calls += 1
@@ -114,7 +123,7 @@ class Graph:
             except (ValueError, AttributeError):
                 err = {}
             later = e.code >= 500 or e.code == 429 or err.get("is_transient") or err.get("code") in (4, 17, 32, 613)
-            raise (RuntimeError if later else Rejected)(scrub(f"HTTP {e.code}: {text[:400]}")) from None
+            raise (RuntimeError if later else Expired if err.get("code") == 190 else Rejected)(f"HTTP {e.code}: {scrub(text)[:400]}") from None      # cut after the token is out: half of it would not be found
 
     def get(self, path, **params):
         return self._req(path, **params)
@@ -122,22 +131,47 @@ class Graph:
     def post(self, path, **params):
         return self._req(path, method="POST", **params)
 
-    def connect(self):
-        """IG-login tokens start with 'IG' (graph.instagram.com), Facebook-login tokens do not."""
+    def connect(self, want="", version=""):
+        """IG-login tokens start with 'IG' (graph.instagram.com), Facebook-login tokens do not.
+        want / version: account and API version of the entry. With several accounts and none named, nothing is guessed."""
+        v = os.environ.get("IG_API_VERSION") or (version if re.fullmatch(r"v\d+\.\d+", str(version)) else API_VERSION)
+        self.uid = os.environ.get("IG_USER_ID")
         if self.tok.startswith("IG"):
-            self.base = f"https://graph.instagram.com/{API_VERSION}"
-            self.uid = os.environ.get("IG_USER_ID") or self.get("me", fields="user_id").get("user_id")
+            self.base = f"https://graph.instagram.com/{v}"
+            self.uid = self.uid or self.get("me", fields="user_id").get("user_id")
         else:
-            self.base = f"https://graph.facebook.com/{API_VERSION}"
-            self.uid = os.environ.get("IG_USER_ID")
+            self.base = f"https://graph.facebook.com/{v}"
             if not self.uid:
-                pages = self.get("me/accounts", fields="instagram_business_account").get("data", [])
-                self.uid = next((p["instagram_business_account"]["id"] for p in pages
-                                 if p.get("instagram_business_account")), None)
+                pages = self.get("me/accounts", fields="instagram_business_account", limit="50").get("data", [])
+                ids = [str(p["instagram_business_account"]["id"]) for p in pages if p.get("instagram_business_account")]
+                if len(set(ids)) > 1 and not want:
+                    raise Broken("Token sieht mehrere Instagram-Konten, der Eintrag nennt keins. Repo-Variable IG_USER_ID setzen. Nichts gepostet")
+                self.uid = want if want in ids else next(iter(ids), None)
         if not self.uid:
             raise Broken("Instagram user id not found (set repo variable IG_USER_ID).")
         self.uid = str(self.uid)
         return self
+
+
+def login(entry):
+    """Connected for this entry, with the account's name in the log (dry run too)."""
+    api = Graph().connect(str(entry.get("ig_user_id") or ""), str(entry.get("api_version") or ""))
+    try:
+        api.name = str(api.get(api.uid, fields="username").get("username") or "")
+        name = "@" + (api.name or "?")
+    except Exception as ex:  # noqa: BLE001  only for the log
+        name = f"name not read ({ex})"
+    log(f"{entry['tag']}: Instagram account {name}, id {api.uid}")
+    return api
+
+
+def right_account(entry, api):
+    """The HQ planned this for one account (RV07-04): any other one gets nothing. The HQ knows the id of the Facebook login. An Instagram
+    login may number the same account differently [not checked], so there the same name counts too (names are unique)."""
+    want = str(entry.get("ig_user_id") or "")
+    if want and want != str(api.uid) and not (str(api.tok).startswith("IG") and api.name and api.name == entry.get("ig_username")):
+        raise (Unclear if entry.get("publish_sent") else Broken)(
+            f"Falsches Instagram-Konto: geplant für {want}, GitHub ist angemeldet als {api.uid}. Token oder IG_USER_ID im Repo prüfen")
 
 
 # ---------- GitHub (release assets, successor run) ----------
@@ -298,6 +332,7 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
                 raise Moved(f"{tag}: cancelled or moved meanwhile")
             entry.clear()                    # same object: the caller sees what was really used
             entry.update(fresh)
+        right_account(entry, api)
         params = {"media_type": "REELS", "video_url": entry["video_url"], "caption": entry.get("caption") or "",
                   "share_to_feed": "true" if entry.get("share_to_feed", True) else "false"}
         if entry.get("collaborators"):
@@ -314,7 +349,10 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
         if not dry:
             save(entry, f"processing {tag}")
         log(f"{tag}: container {cid}")
+    right_account(entry, api)
     cid = entry["container_id"]
+    asked = bool(entry.get("publish_sent"))    # an earlier try asked Instagram to post this container and got no answer: it may be
+                                               # out, so nothing below may say "error, nothing posted" (the user would plan it again)
     sc, detail = wait_container(api, cid, sleep)
     log(f"{tag}: container {cid} {sc}")
     if sc == "PUBLISHED":
@@ -323,11 +361,12 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
             raise RuntimeError(f"Container {cid} is PUBLISHED, but the post is not among the recent media")
         return finish(entry, hit, save, dry)
     if sc != "FINISHED":
-        raise Broken(f"Container {cid}: {sc} {detail[:200]}")
+        raise (Unclear if asked else Broken)(f"Container {cid}: {sc} {detail[:200]}")
     hit = find_recent(api, entry)
-    if hit:
-        log(f"{tag}: same caption already posted ({hit.get('id')}), no second post")
+    if hit and asked:
         return finish(entry, hit, save, dry)
+    if hit:                                    # not from this container: another Reel, or this one posted from the PC
+        raise Broken(f"Gleiche Beschreibung ist schon gepostet ({hit.get('permalink') or hit.get('id')}), bitte prüfen. Dieses Reel wurde nicht gepostet")
     if dry:
         log(f"{tag}: DRY RUN, container FINISHED, media_publish skipped")
         return entry
@@ -335,13 +374,16 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
     if not fresh or fresh.get("container_id") != cid:
         raise Moved(f"{tag}: taken out of the queue meanwhile")
     if now() > (slot_ts(entry) or 0) + LATE_S:
-        raise Broken("Zu spät (Slot + 30 min vorbei), nichts gepostet")
+        raise (Unclear if asked else Broken)("Zu spät (Slot + 30 min vorbei), unklar, ob gepostet" if asked else "Zu spät (Slot + 30 min vorbei), nichts gepostet")
+    if not asked:                              # on GitHub before the call: a successor run knows it too. Not saved, no post
+        entry["publish_sent"] = datetime.fromtimestamp(now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        save(entry, f"publishing {tag}")
     try:
         mid = str(api.post(f"{api.uid}/media_publish", creation_id=cid).get("id") or "")
     except Rejected as ex:
         if str(api.get(cid, fields="status_code").get("status_code") or "").upper() == "PUBLISHED":
             raise RuntimeError(f"refused, but container {cid} is PUBLISHED") from None
-        raise Broken(str(ex)) from None
+        raise (Unclear if asked else Broken)(str(ex)) from None
     if not mid:
         raise RuntimeError("media_publish returned no media id")
     info = {"id": mid}
@@ -352,11 +394,30 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
     return finish(entry, info, save, dry)
 
 
+def check_token():
+    """Once at the start of a real run: with an expired token every planned reel would be missed. The run fails now
+    (GitHub sends a mail) and the queue stays as it is. Any other trouble here is left to the tries at the slot."""
+    if not TOKEN or not any(e.get("state") == "queued" for e in load_entries()):
+        return
+    try:
+        api = Graph().connect()
+        if not api.calls:                      # IG_USER_ID is set, nothing was asked yet
+            api.get("me", fields="id")
+    except Expired:
+        msg = "Instagram refuses IG_TOKEN (expired or invalid). Put a new token into the secret IG_TOKEN, then run this workflow again. Nothing was posted or changed."
+        log(f"::error::{msg}")
+        raise SystemExit(f"failed: {msg}") from None
+    except Exception as ex:  # noqa: BLE001
+        log(f"token not checked ({ex})")
+
+
 def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=reload_entry, refresh=pull,
               successor=start_successor):
     """Real run: post every due entry, wait for the slots of the next CHAIN_S, hand over after WATCH_S."""
+    if api is None:
+        check_token()
     end, done = now() + WATCH_S, 0
-    failed, tries, hold = [], {}, {}         # by (tag, queued_at): a reel planned again is a new one
+    failed, tries, hold, why = [], {}, {}, {}         # by (tag, queued_at): a reel planned again is a new one
     while True:
         if not refresh():
             log("queue not refreshed")
@@ -364,11 +425,14 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
         work, ahead = [], []
         for e in load_entries():
             key = (e.get("tag"), e.get("queued_at"))
-            if key in failed:
-                continue
             c, left = classify(e, t), (slot_ts(e) or 0) - t
+            if key in failed and not (c == "missed" and key in why):
+                if key in why:               # stay until the slot is missed, to note the real reason and not "no run"
+                    ahead.append(max(0, left + LATE_S) + 1)
+                continue
             if c == "missed":
-                e.update(state="missed", error="Kein Lauf bis Slot + 30 min, nichts gepostet")
+                e.update(state="missed", error=f"Nichts gepostet bis Slot + 30 min: {why[key]}" if key in why else "Kein Lauf bis Slot + 30 min, nichts gepostet")
+                why.pop(key, None)
                 log(f"{e['tag']}: missed")
                 try:
                     save(e, f"missed {e['tag']}")
@@ -391,9 +455,15 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
         if work:
             _, key, e = min(work, key=lambda x: x[0])
             try:
-                if not TOKEN and api is None:
-                    raise Broken("IG_TOKEN secret is missing.")
-                process(e, api or Graph().connect(), save, now=now, sleep=sleep, reload=reload)
+                try:
+                    if not TOKEN and api is None:
+                        raise Broken("IG_TOKEN secret is missing.")
+                    g = api or login(e)
+                except Broken as ex:
+                    if e.get("publish_sent"):       # asked in an earlier run: it may be out, so this is no "nothing posted"
+                        raise Unclear(str(ex)) from None
+                    raise
+                process(e, g, save, now=now, sleep=sleep, reload=reload)
                 done += 1
             except Moved as ex:
                 log(ex)
@@ -405,9 +475,14 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
                     save(e, f"error {e['tag']}")
                 except Exception as ex2:  # noqa: BLE001
                     log(f"{e['tag']}: error state not saved ({scrub(ex2)})")
+            except Unclear as ex:
+                failed.append(key)
+                log(f"{e['tag']}: unclear whether posted ({ex})")
             except Exception as ex:  # noqa: BLE001  unclear: never write error here, the post may be out
                 tries[key] = tries.get(key, 0) + 1
                 hold[key] = now() + RETRY_S
+                if e.get("state") == "queued":
+                    why[key] = scrub(ex)[:300]
                 log(f"{e['tag']}: try {tries[key]} of {TRIES} failed ({scrub(ex)[:400]})")
                 if tries[key] >= TRIES:
                     failed.append(key)
@@ -440,10 +515,10 @@ def run_dry(only="", api=None, save=git_save, now=time.time, sleep=time.sleep):
     if not work:
         log("nothing due")
         return 0
-    api, failed = api or Graph().connect(), []
+    failed = []
     for e in work:
         try:
-            process(e, api, save, now=now, sleep=sleep, dry=True)
+            process(e, api or login(e), save, now=now, sleep=sleep, dry=True)
         except Exception as ex:  # noqa: BLE001
             log(f"{e['tag']}: ERROR {scrub(ex)[:400]}")
             failed.append(e["tag"])
@@ -466,7 +541,7 @@ def run_cleanup(now=time.time):
         for a in old:
             gh("DELETE", f"releases/assets/{a['id']}")
             n += 1
-        if len(old) == len(assets) and now() - _iso_ts(rel.get("created_at")) > ASSET_MAX_AGE_S:
+        if len(old) == len(assets) and now() - _iso_ts(rel.get("published_at") or rel.get("created_at")) > ASSET_MAX_AGE_S:
             delete_release(tag)
     log(f"cleanup: {n} old assets deleted")
     return n

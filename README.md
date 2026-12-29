@@ -8,13 +8,14 @@ Quelle dieses Ordners: `reel-kit/github/reel-queue/` (dort ändern, dann hierher
 2. Workflow **publish queue** startet sofort beim Planen und zusätzlich nach Zeitplan (stündlich eingestellt, GitHub startet real nur alle 3 bis 7 h). Ein Lauf bleibt wach, bis alle Slots der nächsten 12 h gepostet sind, liest die Warteschlange alle 5 min neu und startet nach 5 h seinen Nachfolger. Zum Slot legt er den Container mit `video_url` an, schreibt die Container-ID ins Repo (Doppel-Schutz), wartet bis 10 min auf `FINISHED`, prüft die letzten Posts auf gleiche Beschreibung, dann `media_publish`.
 3. Netzfehler: der Eintrag bleibt stehen und wird alle 2 min neu versucht (ein schon geposteter Container wird dabei erkannt). Erfolg: Status `published` + Media-ID + Link, Release-Datei wird gelöscht. Fehler: Status `error`, Datei bleibt, der Lauf schlägt fehl (GitHub schickt dir eine Mail).
 4. Lief bis Slot + 30 min kein Lauf: Status `missed`, nichts wird gepostet. Das HQ zeigt es in „Verpasste Uploads“, sobald der Laptop wieder an ist. Kein automatisches Nachholen.
+   Token abgelaufen: Der Lauf schlägt schon beim Start fehl (Mail von GitHub), solange etwas geplant ist, und ändert nichts. Neuen Token als Secret `IG_TOKEN` eintragen, dann Actions > "publish queue" > Run workflow, `dry_run` aus.
 5. Aufräumen nach jedem Lauf: Release-Dateien älter als 48 h werden gelöscht, egal welcher Status. Ausnahme: ein noch geplantes Reel, dessen Slot in der Zukunft liegt.
 
 Wichtig: Eine geplante Release-Datei ist bis zum Posten **öffentlich herunterladbar** (Repo ist öffentlich).
 
 ## Einrichten (einmal)
 1. Dateien hochladen: `run_queue.py`, `.github/workflows/publish.yml`, `README.md` (probe.* dürfen bleiben).
-2. Secret `IG_TOKEN` ist schon gesetzt (Schritt 0). Optional Repo-Variable `IG_USER_ID` (spart einen API-Aufruf).
+2. Secret `IG_TOKEN` ist schon gesetzt (Schritt 0). Repo-Variable `IG_USER_ID`: optional (spart einen API-Aufruf). Jeder Eintrag nennt das Konto, für das er geplant ist (`ig_user_id`). Ist GitHub für ein anderes angemeldet, wird nichts gepostet (Status `error`). Name und Nummer des Kontos stehen im Protokoll jedes Laufs, auch beim Test ohne Posten.
 3. Settings > Actions > General > Workflow permissions: „Read and write permissions“ (der Workflow schreibt `queue/` und löscht Release-Dateien).
 4. Test ohne Posten: Reel im HQ planen, dann Actions > "publish queue" > Run workflow, `dry_run` angehakt lassen, `only` = Tag (z. B. `q-2026-12-12_0011-3`). Legt nur einen Container an, postet nie, ändert die Warteschlange nicht.
 
