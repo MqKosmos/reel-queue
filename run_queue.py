@@ -27,6 +27,12 @@ from pathlib import Path
 API_VERSION = os.environ.get("IG_API_VERSION") or "v25.0"          # only for entries that name none
 TOKEN = (os.environ.get("IG_TOKEN") or "").strip()
 QUEUE = Path(os.environ.get("QUEUE_DIR", "queue"))
+STATUS = "status.json"     # beside the queue folder: what this run knows and the HQ has to show before a slot is missed
+CALM_S = 600               # it is not written while a slot is this near: no post waits for it
+GIT_S = 120                # a git call that hangs has failed
+STATUS_S = 3 * 3600        # a run writes it again after this time even if nothing changed: the HQ sees that runs still start
+MARK = "reel-kit Warteschlange"      # in the text of every release the HQ makes (ghqueue.RELEASE_BODY); without it nothing is deleted
+SAME_S = 2.0               # two videos whose lengths differ by more are two Reels
 AHEAD_S = 65 * 60          # dry run: slots this far ahead count as due
 CHAIN_S = 12 * 3600        # a real run waits for slots this far ahead (cron gaps seen 17.-20.12.2026: up to 7.3 h)
 WATCH_S = 5 * 3600         # then a successor takes over: GitHub ends a job after 6 h
@@ -36,6 +42,7 @@ POLL_S = 20
 POLL_N = 30                # 10 min
 MAX_CALLS = 90             # per reel; 200 calls/h are shared with ig-collector
 ASSET_MAX_AGE_S = 48 * 3600
+CONTAINER_S = 24 * 3600    # Instagram forgets a container after 24 h [research/R01]
 RETRY_S = 120              # network trouble: the entry stays as it is on GitHub and gets another try
 TRIES = 12
 
@@ -55,6 +62,11 @@ class Expired(Rejected):
 class Unclear(RuntimeError):
     """Asked to post earlier, no answer, and now it does not go on: another try does not help, but the post may be out.
     The entry stays "processing", the HQ asks the user 90 min after the slot."""
+
+
+# status.json is public: it holds these keys, times and queue tags, never a text, an account or an address. ghqueue.STOPPED has the same
+STOPPED = {"token": "Instagram-Token auf GitHub ist abgelaufen oder ungültig (Secret IG_TOKEN)", "notoken": "Auf GitHub fehlt der Instagram-Token (Secret IG_TOKEN)",
+           "account": "GitHub ist mit einem anderen Instagram-Konto angemeldet (Token oder IG_USER_ID im Repo prüfen)"}
 
 
 class Moved(RuntimeError):
@@ -83,8 +95,10 @@ def slot_ts(entry):
 
 
 def classify(entry, now):
-    """'due' | 'resume' | 'missed' | 'skip'."""
+    """'due' | 'resume' | 'missed' | 'look' | 'skip'."""
     st = entry.get("state")
+    if st == "processing" and entry.get("unclear"):        # given up, the user decides in the HQ. look() asks once per run
+        return "look" if entry.get("container_id") and now - (slot_ts(entry) or 0) < CONTAINER_S else "skip"
     if st == "processing" and entry.get("container_id"):
         return "resume"
     sts = slot_ts(entry)
@@ -200,10 +214,18 @@ def start_successor():
         raise RuntimeError("publish.yml not found")
 
 
+def ours(rel):
+    """Did the HQ put this release here? The repo may hold others (RV07-13)."""
+    return str(rel.get("tag_name") or "").startswith("q-") and MARK in str(rel.get("body") or "")
+
+
 def delete_release(tag):
-    """Release + tag, each only if it exists (DELETE on a missing ref answers 422, not 404)."""
+    """Release + tag, each only if it exists (DELETE on a missing ref answers 422, not 404), and only one of the queue."""
     q = urllib.parse.quote(tag)
     rel = gh("GET", f"releases/tags/{q}")
+    if not tag.startswith("q-") or rel and not ours(rel):
+        log(f"{tag}: not a release of the queue, left alone")
+        return
     if rel:
         gh("DELETE", f"releases/{rel['id']}")
     if gh("GET", f"git/ref/tags/{q}"):
@@ -215,33 +237,47 @@ def load_entries():
     out = []
     for f in sorted(QUEUE.glob("*.json")):
         try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
+            e = json.loads(f.read_text(encoding="utf-8"))
         except ValueError:
+            e = None
+        if isinstance(e, dict) and e.get("tag") == f.stem:
+            out.append(e)
+        else:                                  # one broken file must not end the run for the others
             log(f"{f.name}: unreadable, skipped")
     return out
 
 
 def _git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True)
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=GIT_S)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", "timeout")
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def git_save(entry, msg):
-    """Write the entry and push it. Must succeed before media_publish (double-publish guard).
-    On failure the checkout goes back to the remote state: no unpushed commit may travel with a later push."""
-    f = QUEUE / f"{entry['tag']}.json"
-    entry["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    f.write_text(json.dumps(entry, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    """Write the entry and push it. Must succeed before media_publish (double-publish guard)."""
+    entry["updated_at"] = _iso(time.time())
+    _push(QUEUE / f"{entry['tag']}.json", entry, msg)
+
+
+def _push(f, data, msg, tries=4):
+    """On failure the checkout goes back to the remote state: no unpushed commit may travel with a later push."""
+    f.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     try:
         if _git("add", str(f)).returncode or _git("commit", "-q", "-m", msg).returncode:
             raise RuntimeError("git commit failed")
-        for i in range(4):
+        for i in range(tries):
             if _git("push", "-q").returncode == 0:
                 return
             if _git("fetch", "-q").returncode == 0 and _git("rebase", "-q", "@{u}").returncode != 0:
                 _git("rebase", "--abort")
-                raise Moved(f"{entry['tag']}: changed on GitHub meanwhile")
+                raise Moved(f"{f.stem}: changed on GitHub meanwhile")
             time.sleep(5 * (i + 1))
-        raise RuntimeError("git push failed 4 times")
+        raise RuntimeError(f"git push failed {tries} times")
     except Exception:
         _git("reset", "-q", "--hard", "@{u}")
         raise
@@ -259,8 +295,37 @@ def reload_entry(tag):
     """Fresh copy from the remote (the HQ may have cancelled or changed it while we slept). No copy, no post."""
     if not pull():
         raise RuntimeError("Warteschlange vor dem Posten nicht lesbar, nichts gepostet")
-    f = QUEUE / f"{tag}.json"
-    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    return next((e for e in load_entries() if e["tag"] == tag), None)
+
+
+def read_status():
+    try:
+        st = json.loads((QUEUE.parent / STATUS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return st if isinstance(st, dict) and isinstance(st.get("seen", {}), dict) else {}
+
+
+def save_status(kind=None, expires=None, push=_push, now=time.time):
+    """status.json for the HQ: which entries a run has read, and what will stop them all. kind: a key of STOPPED |
+    "" = all right | None = not known now, what was found last stays. -> False: not written, the caller tries again later.
+    Trouble in here never stops a post, and none waits for it: near a slot only what stops every post is written."""
+    try:
+        old, t, entries = read_status(), now(), load_entries()
+        if not kind and any(classify(e, t) in ("due", "resume") and -LATE_S <= (slot_ts(e) or 0) - t < CALM_S for e in entries):
+            return False
+        new = dict(old, seen={e["tag"]: e.get("queued_at") for e in entries if e.get("state") == "queued"})
+        if kind is not None:
+            new.update(kind=kind, since="" if not kind else old.get("since") if kind == old.get("kind") else _iso(t))
+        if expires is not None:
+            new["token_expires"] = expires
+        if new == old and 0 <= t - _iso_ts(old.get("at")) < STATUS_S:
+            return True
+        push(QUEUE.parent / STATUS, dict(new, at=_iso(t)), "status", tries=2)
+        return True
+    except Exception as ex:  # noqa: BLE001
+        log(f"status not saved ({ex})")
+        return False
 
 
 # ---------- one entry ----------
@@ -268,14 +333,67 @@ def _norm(s):
     return re.sub(r"\s+", " ", str(s or "")).strip()
 
 
+def mp4_seconds(fh, until):
+    """Length from the header of an mp4 stream, None when it does not say."""
+    while True:
+        h = fh.read(8)
+        if len(h) < 8:
+            return None
+        size, kind = int.from_bytes(h[:4], "big") - 8, h[4:8]
+        if size == -7:                                     # 64 bit size follows
+            size = int.from_bytes(fh.read(8), "big") - 16
+        if size < 0:
+            return None
+        if kind == b"moov":
+            m = fh.read(min(size, 50 << 20))
+            i = m.find(b"mvhd")
+            at, n = (i + 24, 8) if i >= 0 and m[i + 4:i + 5] == b"\1" else (i + 16, 4)
+            if i < 0 or len(m) < at + 4 + n:
+                return None
+            scale, dur = int.from_bytes(m[at:at + 4], "big"), int.from_bytes(m[at + 4:at + 4 + n], "big")
+            return dur / scale if scale and 0 < dur < 256 ** n - 1 else None
+        while size > 0:
+            got = len(fh.read(min(size, 1 << 20)))
+            if not got or time.time() > until:
+                return None
+            size -= got
+
+
+_LENGTH = {}
+
+
+def video_seconds(key, url):
+    if key not in _LENGTH:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "reel-queue"}), timeout=30) as r:
+                got = mp4_seconds(r, time.time() + 90)
+        except Exception as ex:  # noqa: BLE001
+            log(f"length of a video not read ({type(ex).__name__})")
+            got = None
+        if not got:
+            return None
+        _LENGTH[key] = got
+    return _LENGTH[key]
+
+
+def other_reel(entry, media):
+    """Same text, but certainly another video (RV07-10)? Only a clearly different length says so. Not to be told = no: then nothing is posted."""
+    if not (media.get("media_url") and entry.get("video_url")):
+        return False
+    a = video_seconds((entry.get("tag"), entry.get("queued_at")), entry["video_url"])
+    b = a and video_seconds(media.get("id"), media["media_url"])
+    return bool(a and b) and abs(a - b) > SAME_S
+
+
 def find_recent(api, entry):
-    """Media with the same caption posted since the entry was queued (local path or an earlier run)."""
+    """Media with the same caption posted since the entry was queued (local path or an earlier run), without other Reels."""
     since = entry.get("queued_at") or ""
     taken = {e.get("media_id") for e in load_entries() if e.get("tag") != entry.get("tag")}   # another reel, same text
-    res = api.get(f"{api.uid}/media", fields="id,caption,permalink,timestamp", limit="20")
+    res = api.get(f"{api.uid}/media", fields="id,caption,permalink,timestamp,media_url", limit="20")
     for m in res.get("data") or []:
         ts = str(m.get("timestamp") or "")
-        if str(m.get("id")) not in taken and _norm(m.get("caption")) == _norm(entry.get("caption")) and (not since or _iso_ts(ts) >= _iso_ts(since) - 60):
+        if str(m.get("id")) not in taken and _norm(m.get("caption")) == _norm(entry.get("caption")) and (not since or _iso_ts(ts) >= _iso_ts(since) - 60) \
+                and not other_reel(entry, m):
             return m
     return None
 
@@ -291,14 +409,14 @@ def _iso_ts(s):
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
 
 
-def wait_container(api, cid, sleep):
+def wait_container(api, cid, sleep, polls=POLL_N):
     sc, detail = "", ""
-    for i in range(POLL_N):
+    for i in range(polls):
         st = api.get(cid, fields="status_code,status")
         sc, detail = str(st.get("status_code") or "").upper(), str(st.get("status") or "")
         if sc in ("FINISHED", "PUBLISHED", "ERROR", "EXPIRED"):
             break
-        if i + 1 < POLL_N:
+        if i + 1 < polls:
             sleep(POLL_S)
     return sc or "IN_PROGRESS", detail
 
@@ -306,6 +424,7 @@ def wait_container(api, cid, sleep):
 def finish(entry, media, save, dry):
     entry.update(state="published", media_id=str(media.get("id") or ""), permalink=str(media.get("permalink") or ""),
                  published_at=str(media.get("timestamp") or ""), error="")
+    entry.pop("unclear", None)
     if dry:
         return entry
     save(entry, f"published {entry['tag']}")
@@ -342,7 +461,7 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
         try:
             cid = str(api.post(f"{api.uid}/media", **params).get("id") or "")
         except Rejected as ex:
-            raise Broken(str(ex)) from None
+            raise Broken(str(ex)) from ex
         if not cid:
             raise Broken("Instagram returned no container id")
         entry.update(state="processing", container_id=cid)
@@ -353,7 +472,8 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
     cid = entry["container_id"]
     asked = bool(entry.get("publish_sent"))    # an earlier try asked Instagram to post this container and got no answer: it may be
                                                # out, so nothing below may say "error, nothing posted" (the user would plan it again)
-    sc, detail = wait_container(api, cid, sleep)
+    late = now() > (slot_ts(entry) or 0) + LATE_S           # nothing goes out any more: one look, the others are waiting
+    sc, detail = wait_container(api, cid, sleep, 1 if late else POLL_N)
     log(f"{tag}: container {cid} {sc}")
     if sc == "PUBLISHED":
         hit = find_recent(api, entry)
@@ -376,14 +496,17 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
     if now() > (slot_ts(entry) or 0) + LATE_S:
         raise (Unclear if asked else Broken)("Zu spät (Slot + 30 min vorbei), unklar, ob gepostet" if asked else "Zu spät (Slot + 30 min vorbei), nichts gepostet")
     if not asked:                              # on GitHub before the call: a successor run knows it too. Not saved, no post
-        entry["publish_sent"] = datetime.fromtimestamp(now(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        entry["publish_sent"] = _iso(now())
         save(entry, f"publishing {tag}")
+        if now() > (slot_ts(entry) or 0) + LATE_S:          # git hung in between
+            entry.pop("publish_sent")
+            raise Broken("Zu spät (Slot + 30 min vorbei), nichts gepostet")
     try:
         mid = str(api.post(f"{api.uid}/media_publish", creation_id=cid).get("id") or "")
     except Rejected as ex:
         if str(api.get(cid, fields="status_code").get("status_code") or "").upper() == "PUBLISHED":
             raise RuntimeError(f"refused, but container {cid} is PUBLISHED") from None
-        raise (Unclear if asked else Broken)(str(ex)) from None
+        raise (Unclear if asked else Broken)(str(ex)) from ex
     if not mid:
         raise RuntimeError("media_publish returned no media id")
     info = {"id": mid}
@@ -394,36 +517,89 @@ def process(entry, api, save, now=time.time, sleep=time.sleep, dry=False, reload
     return finish(entry, info, save, dry)
 
 
-def check_token():
-    """Once at the start of a real run: with an expired token every planned reel would be missed. The run fails now
-    (GitHub sends a mail) and the queue stays as it is. Any other trouble here is left to the tries at the slot."""
-    if not TOKEN or not any(e.get("state") == "queued" for e in load_entries()):
-        return
+def look(entry, api, save):
+    """An entry given up as unclear: has it turned up on Instagram? One question per run, it never fails and never posts."""
+    if str(api.get(entry["container_id"], fields="status_code").get("status_code") or "").upper() == "PUBLISHED":
+        hit = find_recent(api, entry)
+        if hit:
+            finish(entry, hit, save, False)
+
+
+def token_expiry(api):
+    """ISO time at which the token ends, "" = never, or not asked (Instagram login: debug_token does not know it [research/R01]).
+    None = no answer now, the date found last stays. The date is no secret."""
+    if api.tok.startswith("IG"):
+        return ""
     try:
-        api = Graph().connect()
-        if not api.calls:                      # IG_USER_ID is set, nothing was asked yet
-            api.get("me", fields="id")
+        exp = int((api.get("debug_token", input_token=api.tok).get("data") or {}).get("expires_at") or 0)
+    except Exception as ex:  # noqa: BLE001
+        log(f"end of the token not read ({ex})")
+        return None
+    return _iso(exp) if exp else ""
+
+
+def check_token(note=None):
+    """Once at the start of a real run: with an expired token every planned reel would be missed. The run fails now
+    (GitHub sends a mail) and the queue stays as it is. Any other trouble here is left to the tries at the slot.
+    note: what is wrong goes to status.json too, so the HQ shows it days before the slot (RV07-07). -> what note() has to be told: (kind, expires)."""
+    queued = [e for e in load_entries() if e.get("state") == "queued"]
+    if not queued:
+        return ()
+    if not TOKEN:
+        return ("notoken",)
+    try:
+        for e in {str(e.get("ig_user_id") or ""): e for e in queued}.values():      # one, unless planned for several accounts
+            api = Graph().connect(str(e.get("ig_user_id") or ""), str(e.get("api_version") or ""))
+            if not api.calls:                  # IG_USER_ID is set, nothing was asked yet
+                api.get("me", fields="id")
+            if note:
+                if api.tok.startswith("IG"):
+                    api.name = str(api.get(api.uid, fields="username").get("username") or "")
+                right_account(e, api)
+        if note:
+            return ("", token_expiry(api))
     except Expired:
+        if note:
+            note("token")
         msg = "Instagram refuses IG_TOKEN (expired or invalid). Put a new token into the secret IG_TOKEN, then run this workflow again. Nothing was posted or changed."
         log(f"::error::{msg}")
         raise SystemExit(f"failed: {msg}") from None
+    except Broken as ex:
+        log(f"account: {ex}")
+        return ("account",)
     except Exception as ex:  # noqa: BLE001
         log(f"token not checked ({ex})")
+    return ()
+
+
+def give_up(entry, ex, save):
+    """Noted in the entry, so the next runs do not take it up and fail over it every time (RV07-14). Its state stays: the HQ asks the user."""
+    entry["unclear"] = scrub(ex)[:300]
+    try:
+        save(entry, f"unclear {entry['tag']}")
+    except Exception as ex2:  # noqa: BLE001
+        log(f"{entry['tag']}: unclear not saved ({scrub(ex2)})")
 
 
 def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=reload_entry, refresh=pull,
-              successor=start_successor):
-    """Real run: post every due entry, wait for the slots of the next CHAIN_S, hand over after WATCH_S."""
-    if api is None:
-        check_token()
+              successor=start_successor, note=None):
+    """Real run: post every due entry, wait for the slots of the next CHAIN_S, hand over after WATCH_S. note: save_status."""
+    before = read_status() if note else {}     # what the last run knew: the reason for a slot missed since
+    say = check_token(note) if api is None else ()
+    seen, looked = set(), set()
     end, done = now() + WATCH_S, 0
     failed, tries, hold, why = [], {}, {}, {}         # by (tag, queued_at): a reel planned again is a new one
     while True:
         if not refresh():
             log("queue not refreshed")
         t = now()
-        work, ahead = [], []
-        for e in load_entries():
+        work, ahead, asks, entries = [], [], [], load_entries()
+        new = {(e.get("tag"), e.get("queued_at")) for e in entries if e.get("state") == "queued"} - seen
+        if note and (new or say):              # also what is planned while this run waits: the HQ wants to know that it was read
+            if note(*say):
+                seen, say = seen | new, ()
+            entries = load_entries()           # its push may have brought changes of the HQ
+        for e in entries:
             key = (e.get("tag"), e.get("queued_at"))
             c, left = classify(e, t), (slot_ts(e) or 0) - t
             if key in failed and not (c == "missed" and key in why):
@@ -431,8 +607,10 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
                     ahead.append(max(0, left + LATE_S) + 1)
                 continue
             if c == "missed":
-                e.update(state="missed", error=f"Nichts gepostet bis Slot + 30 min: {why[key]}" if key in why else "Kein Lauf bis Slot + 30 min, nichts gepostet")
-                why.pop(key, None)
+                known = why.pop(key, "") or (
+                    STOPPED.get(before.get("kind"), "") if e.get("queued_at") and (before.get("seen") or {}).get(e["tag"]) == e["queued_at"]
+                    and _iso_ts(before.get("since")) <= (slot_ts(e) or 0) + LATE_S else "")
+                e.update(state="missed", error=f"Nichts gepostet bis Slot + 30 min: {known}" if known else "Kein Lauf bis Slot + 30 min, nichts gepostet")
                 log(f"{e['tag']}: missed")
                 try:
                     save(e, f"missed {e['tag']}")
@@ -444,6 +622,9 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
                     continue
                 ahead = None                 # the save may have pulled in changes: read everything again
                 break
+            elif c == "look":
+                if key not in looked:
+                    asks.append((key, e))
             elif c in ("due", "resume") and hold.get(key, 0) > t:
                 ahead.append(hold[key] - t)
             elif c == "resume" or (c == "due" and left <= STEP_S):
@@ -453,7 +634,7 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
         if ahead is None:
             continue
         if work:
-            _, key, e = min(work, key=lambda x: x[0])
+            _, key, e = min(work, key=lambda x: (x[0] < t - LATE_S, x[0]))       # one that hangs since its slot goes last
             try:
                 try:
                     if not TOKEN and api is None:
@@ -475,17 +656,35 @@ def run_watch(api=None, save=git_save, now=time.time, sleep=time.sleep, reload=r
                     save(e, f"error {e['tag']}")
                 except Exception as ex2:  # noqa: BLE001
                     log(f"{e['tag']}: error state not saved ({scrub(ex2)})")
+                if note and isinstance(ex.__cause__, Expired):      # after the entry: its push must not hide a change of the HQ
+                    note("token")
             except Unclear as ex:
                 failed.append(key)
                 log(f"{e['tag']}: unclear whether posted ({ex})")
+                give_up(e, ex, save)
             except Exception as ex:  # noqa: BLE001  unclear: never write error here, the post may be out
                 tries[key] = tries.get(key, 0) + 1
                 hold[key] = now() + RETRY_S
                 if e.get("state") == "queued":
                     why[key] = scrub(ex)[:300]
                 log(f"{e['tag']}: try {tries[key]} of {TRIES} failed ({scrub(ex)[:400]})")
-                if tries[key] >= TRIES:
+                end_of_slot = (slot_ts(e) or 0) + LATE_S
+                if tries[key] >= TRIES and e.get("publish_sent") and now() <= end_of_slot:
+                    hold[key] = end_of_slot + 1        # one last look then, in this run: the next one would fail over it again
+                elif tries[key] >= TRIES:
                     failed.append(key)
+                    if e.get("publish_sent"):
+                        give_up(e, ex, save)
+                if note and isinstance(ex, Expired):
+                    note("token")
+            continue
+        if asks and (TOKEN or api):
+            key, e = asks[0]
+            looked.add(key)
+            try:
+                look(e, api or login(e), save)
+            except Exception as ex:  # noqa: BLE001
+                log(f"{e['tag']}: still unclear ({ex})")
             continue
         if not ahead:
             log(f"nothing left in the next {CHAIN_S // 3600} h, {done} handled")
@@ -528,13 +727,13 @@ def run_dry(only="", api=None, save=git_save, now=time.time, sleep=time.sleep):
 
 
 def run_cleanup(now=time.time):
-    """Delete release assets older than 48 h, whatever the state, except a queued entry that can still be posted."""
+    """Delete release assets of the queue older than 48 h, whatever the state, except a queued entry that can still be posted."""
     keep = {e.get("tag") for e in load_entries()
             if e.get("state") == "queued" and (slot_ts(e) or 0) > now() - 2 * LATE_S}
     n = 0
     for rel in gh("GET", "releases?per_page=100") or []:
         tag = rel.get("tag_name", "")
-        if tag in keep:
+        if tag in keep or not ours(rel):
             continue
         assets = rel.get("assets") or []
         old = [a for a in assets if now() - _iso_ts(a.get("created_at")) > ASSET_MAX_AGE_S]
@@ -563,7 +762,7 @@ def main():
     if dry:
         run_dry(only=only)
     else:
-        run_watch()
+        run_watch(note=save_status)
 
 
 if __name__ == "__main__":
